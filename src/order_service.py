@@ -1,32 +1,26 @@
 # src/order_service.py
+import threading
 import time
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Union
+from typing import List, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from pydantic import BaseModel
 
 from .balance_service import deduct_balance, get_balance, reset_balances
 
 app = FastAPI(title="Order Processing Service")
 
-OrderDict = Dict[str, int]
-
-
-@dataclass
-class ProcessedOrder:
-    id: int
-    status: str
-    priority: bool
-
-
-PriorityFlag = Optional[str]
+# Configuration constants
+DEFAULT_MAX_RETRIES = 3
+STATS_UPDATE_DELAY_SECONDS = 0.001  # Small delay to expose race conditions in tests
 
 
 _daily_stats = {
     "total_revenue": 0.0,
     "order_count": 0,
 }
+
+_stats_lock = threading.Lock()
 
 
 class OrderRequest(BaseModel):
@@ -53,19 +47,24 @@ class StatsResponse(BaseModel):
     order_count: int
 
 
-def _update_daily_stats(amount: float):
+def _update_daily_stats(amount: float) -> None:
     """Update daily statistics with the order amount."""
-    current_revenue = _daily_stats["total_revenue"]
-    current_count = _daily_stats["order_count"]
+    with _stats_lock:
+        current_revenue = _daily_stats["total_revenue"]
+        current_count = _daily_stats["order_count"]
 
-    time.sleep(0.001)
+        time.sleep(STATS_UPDATE_DELAY_SECONDS)
 
-    _daily_stats["total_revenue"] = current_revenue + amount
-    _daily_stats["order_count"] = current_count + 1
+        _daily_stats["total_revenue"] = current_revenue + amount
+        _daily_stats["order_count"] = current_count + 1
 
 
-def _process_single_order(order: OrderRequest, max_retries: int = 3) -> OrderResponse:
-    """Process a single order: validate, deduct balance, update stats."""
+def _process_single_order(order: OrderRequest, max_retries: int = DEFAULT_MAX_RETRIES) -> OrderResponse:
+    """Process a single order: validate, deduct balance, update stats.
+    
+    Now with idempotency: Passing order.id to deduct_balance prevents
+    double-charging on retries after ConnectionError.
+    """
     if order.amount <= 0:
         return OrderResponse(
             id=order.id,
@@ -84,11 +83,20 @@ def _process_single_order(order: OrderRequest, max_retries: int = 3) -> OrderRes
         )
 
     last_error = None
+    stats_updated = False
+    
     for attempt in range(max_retries):
         try:
-            result = deduct_balance(order.customer_id, order.amount)
+            # CRITICAL FIX: Pass order.id for idempotency
+            # If this is a retry and balance was already deducted,
+            # the balance service will return cached result
+            result = deduct_balance(order.customer_id, order.amount, order_id=order.id)
+            
             if result.success:
-                _update_daily_stats(order.amount)
+                # Only update stats once (idempotent)
+                if not stats_updated:
+                    _update_daily_stats(order.amount)
+                    stats_updated = True
 
                 return OrderResponse(
                     id=order.id,
@@ -97,6 +105,8 @@ def _process_single_order(order: OrderRequest, max_retries: int = 3) -> OrderRes
                     new_balance=result.new_balance
                 )
             else:
+                # Failed for business reason (insufficient balance, etc.)
+                # Don't retry these
                 return OrderResponse(
                     id=order.id,
                     status="error",
@@ -104,9 +114,11 @@ def _process_single_order(order: OrderRequest, max_retries: int = 3) -> OrderRes
                     message=result.error
                 )
         except ConnectionError as e:
+            # Network issue - safe to retry now that we have idempotency
             last_error = str(e)
             continue
 
+    # All retries exhausted
     return OrderResponse(
         id=order.id,
         status="error",
@@ -132,27 +144,29 @@ def create_orders_batch(request: BatchOrderRequest) -> List[OrderResponse]:
         result = _process_single_order(order)
         results.append(result)
 
-    results = sorted(results, key=lambda x: x.priority)
+    results = sorted(results, key=lambda x: x.priority, reverse=True)
     return results
 
 
 @app.get("/stats", response_model=StatsResponse)
 def get_stats() -> StatsResponse:
     """Get daily order statistics."""
-    return StatsResponse(
-        total_revenue=_daily_stats["total_revenue"],
-        order_count=_daily_stats["order_count"]
-    )
+    with _stats_lock:
+        return StatsResponse(
+            total_revenue=_daily_stats["total_revenue"],
+            order_count=_daily_stats["order_count"]
+        )
 
 
 @app.post("/reset")
 def reset_state():
     """Reset all state (for testing)."""
     global _daily_stats
-    _daily_stats = {
-        "total_revenue": 0.0,
-        "order_count": 0,
-    }
+    with _stats_lock:
+        _daily_stats = {
+            "total_revenue": 0.0,
+            "order_count": 0,
+        }
     reset_balances()
     return {"status": "reset complete"}
 
@@ -162,26 +176,3 @@ def check_balance(customer_id: int) -> dict:
     """Check a customer's current balance."""
     balance = get_balance(customer_id)
     return {"customer_id": customer_id, "balance": balance}
-
-
-# Legacy functions for backward compatibility with existing tests
-def handle_orders(
-    data: Union[List[OrderDict], PriorityFlag, None],
-) -> Union[List[ProcessedOrder], str]:
-    results: List[ProcessedOrder] = []
-    for d in data:  # type: ignore[assignment]
-        if "amount" not in d or d["amount"] is None or d["amount"] <= 0:
-            results.append({"id": d.get("id"), "status": "error"})
-            continue
-
-        if d.get("priority") == True:
-            results.append({"id": d["id"], "status": "ok", "priority": True})
-        else:
-            results.append({"id": d["id"], "status": "ok", "priority": False})
-
-    results = sorted(results, key=lambda x: x.get("priority", False))
-    return results
-
-
-def process_data(items):
-    return handle_orders(items)
