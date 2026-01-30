@@ -1,14 +1,35 @@
 # tests/test_order_service.py
-from src.order_service import process_data
+"""Tests for basic order validation logic."""
+from fastapi.testclient import TestClient
+from src.order_service import app
+
+
+client = TestClient(app)
 
 
 def test_ok_basic():
-    data = [{"id": 1, "amount": 100}]
-    out = process_data(data)
-    assert out[0]["status"] == "ok"
+    """Test that a valid order succeeds."""
+    client.post("/reset")
+    response = client.post("/orders", json={
+        "id": 1,
+        "customer_id": 1,
+        "amount": 100.0,
+        "priority": False
+    })
+    assert response.status_code == 200
+    result = response.json()
+    assert result["status"] == "ok"
 
 
 def test_error_amount_zero():
-    data = [{"id": 2, "amount": 0}]
-    out = process_data(data)
-    assert out[0]["status"] == "error"
+    """Test that zero amount orders fail validation."""
+    client.post("/reset")
+    response = client.post("/orders", json={
+        "id": 2,
+        "customer_id": 1,
+        "amount": 0,
+        "priority": False
+    })
+    assert response.status_code == 200
+    result = response.json()
+    assert result["status"] == "error"
